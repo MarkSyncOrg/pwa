@@ -436,6 +436,57 @@ test('a local bookmarklet survives a pull that rewrites the whole tree', async (
   await ctx.close();
 });
 
+test('a bookmarklet another device synced survives an upload from here', async ({ browser }) => {
+  // Before core 0.8.0 the upload left it out, which deleted it for every device.
+  const state: ServerState = {
+    blob: await encryptTree([...SEEDED, { title: 'Their bookmarklet', url: UNSAFE_URL }]),
+    lastUpdated: new Date('2024-01-01T00:00:00.000Z').toISOString(),
+    version: '1.1.13',
+  };
+  const ctx = await browser.newContext();
+  await installApiMock(ctx, state);
+  const page = await ctx.newPage();
+  await page.goto('/');
+  await login(page);
+  await expect(page.getByTestId('bookmarkItem')).toHaveCount(2);
+
+  await page.getByTestId('addTitle').fill('Hacker News');
+  await page.getByTestId('addUrl').fill('https://news.ycombinator.com/');
+  await page.getByTestId('addSubmit').click();
+  await expect(page.getByTestId('addMessage')).toHaveText(/synced/i);
+
+  const uploaded = await decryptTree(state.blob);
+  expect(uploaded).toContain('news.ycombinator.com');
+  expect(uploaded).toContain(UNSAFE_URL);
+
+  // Turning the option on brings it to this device, though the service has not changed.
+  await page.getByTestId('syncBookmarklets').check();
+  await page.getByTestId('syncButton').click();
+  await expect(page.getByTestId('unopenableBookmark')).toHaveText('Their bookmarklet');
+  await ctx.close();
+});
+
+test('a sync that was never uploaded cannot be joined', async ({ browser }) => {
+  // No password can be checked against it, so a mistyped one would become the sync's own.
+  const state: ServerState = {
+    blob: '',
+    lastUpdated: new Date('2024-01-01T00:00:00.000Z').toISOString(),
+    version: '1.1.13',
+  };
+  const ctx = await browser.newContext();
+  await installApiMock(ctx, state);
+  const page = await ctx.newPage();
+  await page.goto('/');
+  await page.getByTestId('serviceUrl').fill(SERVICE_URL);
+  await page.getByTestId('syncId').fill(SYNC_ID);
+  await page.getByTestId('password').fill(PASSWORD);
+  await page.getByTestId('loginSubmit').click();
+  await expect(page.getByText('the password cannot be checked')).toBeVisible();
+  await expect(page.getByTestId('bookmarkList')).toHaveCount(0);
+  expect(state.blob).toBe('');
+  await ctx.close();
+});
+
 test('window.marksyncReceiveSharedUrl adds and syncs a bookmark', async ({ browser }) => {
   const state: ServerState = {
     blob: await encryptTree(SEEDED),

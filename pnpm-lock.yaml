@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@marksyncorg/core':
-        specifier: 0.7.1
-        version: 0.7.1
+        specifier: 0.8.0
+        version: 0.8.0
     devDependencies:
       '@playwright/test':
         specifier: 1.65.1
@@ -566,8 +566,8 @@ packages:
   '@jridgewell/trace-mapping@0.3.31':
     resolution: {integrity: sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw==}
 
-  '@marksyncorg/core@0.7.1':
-    resolution: {integrity: sha512-AvDJLUxzgeCJyLf2fFvOdrSJA7/vI67IfyXkKRiY6eVscAcMUENdYqgVKbqpDGxo3ya9KZLGOAo13FAv5e61zA==, tarball: https://npm.pkg.github.com/download/@marksyncorg/core/0.7.1/7726c3965d5c6a4ced3c9d7df06a55a0d2b306d1}
+  '@marksyncorg/core@0.8.0':
+    resolution: {integrity: sha512-UBOmdwpkjUuCAnzgvwGbZdjWBZan0UkBUOlyexhS3hEsHT6f7YoHrpMPp1j+Cq0wnmBHye1WOTcS2bFK5q2zfA==, tarball: https://npm.pkg.github.com/download/@marksyncorg/core/0.8.0/e9a05bd40ee6b5d2cda1bbb039239264be824913}
     engines: {node: '>=22', pnpm: '>=11'}
 
   '@napi-rs/lzma-linux-x64-gnu@1.5.1':
@@ -2899,7 +2899,7 @@ snapshots:
       '@jridgewell/resolve-uri': 3.1.2
       '@jridgewell/sourcemap-codec': 1.6.0
 
-  '@marksyncorg/core@0.7.1':
+  '@marksyncorg/core@0.8.0':
     dependencies:
       lzutf8: 0.6.3
       openapi-fetch: 0.17.0

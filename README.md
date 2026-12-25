@@ -53,9 +53,9 @@ lands:
   `javascript:` and `data:` addresses run whatever they contain in whichever
   context opens them, so a sync anyone else can write would otherwise be a way
   into every device's bookmark bar. Turning it on widens what is uploaded and
-  accepted, never what is rendered as a link. It has to be on everywhere: a
-  device that has it off sanitises them out of the tree it holds and removes
-  them from the sync the next time it uploads.
+  accepted, never what is rendered as a link. A device that has it off does not
+  show the sync's bookmarklets but keeps them there when it uploads (since core
+  0.8.0; a device on an older version still removes them for everyone).
 - **The storage area holds the decryption key.** `SyncInfo.passwordHash` is the
   AES key, and `IndexedDbStorageArea` is plain IndexedDB — anything with script
   access to this origin can decrypt the whole sync. That is inherited

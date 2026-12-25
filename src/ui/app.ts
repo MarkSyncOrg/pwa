@@ -695,10 +695,12 @@ export class App {
     const renderHint = (): void => {
       hint.textContent = checkbox.checked
         ? 'Bookmarklets (javascript: and data: addresses) are uploaded with everything else, ' +
-          'and this app still refuses to open them. Turn it on everywhere: a device that ' +
-          'has it off removes them from the sync the next time it uploads.'
+          'and this app still refuses to open them. Devices that have it off leave them in ' +
+          'the sync, but devices with an older MarkSync version still remove them, so ' +
+          'update those first.'
         : 'Bookmarklets (javascript: and data: addresses) stay on this device and are never ' +
-          'uploaded. Everything else, including chrome:// and file:// bookmarks, is synced.';
+          'uploaded. The ones other devices put in the sync stay there and are not shown ' +
+          'here. Everything else, including chrome:// and file:// bookmarks, is synced.';
     };
     renderHint();
     checkbox.addEventListener('change', () => {
