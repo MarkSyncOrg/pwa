@@ -107,6 +107,10 @@ A sync that fails says why in a notice under the header, which the next successf
 clears. The automatic ones report only what will not pass on its own. A bookmark whose
 upload fails stays in the list and goes up with the next sync.
 
+When another device uploads in the middle of a sync, the service refuses this one's upload
+and the app syncs again, which merges the two. It never forces either side. Adding a
+bookmark and syncing also wait for each other, because a sync rewrites the local tree.
+
 If the service still knows the sync but has lost its data, the notice offers **Upload my
 bookmarks**. It syncs normally first and overwrites only if the service still holds
 nothing, so it cannot replace what another device has already put back. Other devices

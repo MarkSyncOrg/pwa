@@ -54,6 +54,12 @@ const SUGGEST_DEBOUNCE_MS = 450;
 const AUTO_SYNC_MIN_INTERVAL_MS = 60_000;
 
 /**
+ * How many times one sync is tried when other devices keep uploading in the middle of it.
+ * One retry settles the ordinary case; the rest are for a busy moment.
+ */
+const SYNC_ATTEMPTS = 3;
+
+/**
  * A URL arriving from outside the app: an Android share target, an iOS Shortcut, or the
  * native Share Extension.
  *
@@ -217,6 +223,9 @@ function describeError(err: unknown): string {
   if (err instanceof TooManyRequestsError) {
     return 'The sync service is receiving too many requests. Wait a little and try again.';
   }
+  if (err instanceof SyncConflictError) {
+    return 'Other devices are syncing at the same time. Try again in a moment.';
+  }
   if (err instanceof SyncNotFoundError) {
     return 'The sync service does not have this sync ID.';
   }
@@ -237,6 +246,7 @@ function isTransient(err: unknown): boolean {
   return (
     err instanceof NetworkError ||
     err instanceof ServiceOfflineError ||
+    err instanceof SyncConflictError ||
     err instanceof TooManyRequestsError
   );
 }
@@ -354,6 +364,8 @@ export class App {
   private lastSyncStartedAt = 0;
   /** Guards against a second sync starting on top of one already in flight. */
   private syncing = false;
+  /** The last piece of work queued by {@link exclusively}. */
+  private queue: Promise<unknown> = Promise.resolve();
   private addMsgEl: HTMLElement | undefined;
   private addFields: AddFormFields | undefined;
   // The URL a suggestion has already been attempted for. Blurring the URL field
@@ -1061,10 +1073,17 @@ export class App {
     // will not carry from the tree it uploads without telling anyone: the bookmark would
     // sit in the local list looking saved and never reach another device.
     assertSyncableUrl(url, this.urlPolicy);
-    await this.provider.addBookmark(title, url, description, tags);
+    let saved = false;
     try {
-      await this.pushWithLastWriteWins();
+      await this.exclusively(async () => {
+        await this.provider.addBookmark(title, url, description, tags);
+        saved = true;
+        await this.reconcile();
+      });
     } catch (err) {
+      if (!saved) {
+        throw err;
+      }
       await this.refreshResults();
       await this.reportSyncError(err);
       throw new SavedNotSyncedError();
@@ -1083,16 +1102,7 @@ export class App {
    * the local store, so only the button goes back to how it was.
    */
   private async doSync({ silent = false }: { silent?: boolean } = {}): Promise<void> {
-    await this.runSync(async () => {
-      try {
-        await this.engine.sync();
-      } catch (err) {
-        if (!(err instanceof SyncConflictError)) {
-          throw err;
-        }
-        await this.engine.forcePull();
-      }
-    }, silent);
+    await this.runSync(() => this.reconcile(), silent);
   }
 
   /** Runs one operation against the service, with the buttons, header and notice around it. */
@@ -1110,7 +1120,7 @@ export class App {
       this.uploadBtn.disabled = true;
     }
     try {
-      await operation();
+      await this.exclusively(operation);
       await this.recordSync();
       this.showNotice();
       // Only the results region: a sync must not take the add form out from under
@@ -1201,7 +1211,7 @@ export class App {
     let uploaded = false;
     const done = await this.runSync(async () => {
       try {
-        await this.engine.sync();
+        await this.reconcile();
       } catch (err) {
         if (!(err instanceof UnexpectedResponseError) || !(await this.serviceLostData())) {
           throw err;
@@ -1220,17 +1230,33 @@ export class App {
     }
   }
 
-  // Prototype conflict policy (non-goal: sophisticated merge): last-write-wins.
-  private async pushWithLastWriteWins(): Promise<void> {
-    try {
-      await this.engine.sync();
-    } catch (err) {
-      if (err instanceof SyncConflictError) {
-        await this.engine.forcePush();
-      } else {
-        throw err;
+  /**
+   * Syncs, starting over when another device uploads in the middle of it.
+   *
+   * The service then refuses this device's upload, and a new sync merges the two sides.
+   * Forcing either direction instead would drop what the other one had just changed.
+   */
+  private async reconcile(): Promise<void> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await this.engine.sync();
+        return;
+      } catch (err) {
+        if (!(err instanceof SyncConflictError) || attempt === SYNC_ATTEMPTS) {
+          throw err;
+        }
       }
     }
+  }
+
+  /**
+   * Runs work that changes the bookmarks one piece at a time. A sync replaces the whole
+   * local tree, so a bookmark added while one is running would be overwritten by it.
+   */
+  private exclusively<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(work);
+    this.queue = run.catch(() => undefined);
+    return run;
   }
 
   private async logout(): Promise<void> {

@@ -1254,3 +1254,126 @@ test('any other bad answer is reported without offering the upload', async ({ br
   await expect(page.getByTestId('uploadButton')).toHaveCount(0);
   await ctx.close();
 });
+
+const THEIRS = { title: 'From Elsewhere', url: 'https://example.org/' };
+
+/** Has another device upload just before this one's next `times` uploads, which get a 409. */
+async function raceUploads(ctx: BrowserContext, state: ServerState, times: number) {
+  const theirs = await encryptTree([...SEEDED, THEIRS]);
+  const race = { refused: 0 };
+  await ctx.route(`${SERVICE_URL}/bookmarks/*`, async (route) => {
+    if (route.request().method() !== 'PUT' || race.refused >= times) {
+      return route.fallback();
+    }
+    race.refused++;
+    state.blob = theirs;
+    state.lastUpdated = new Date(Date.UTC(2024, 5, race.refused)).toISOString();
+    return route.fulfill({
+      status: 409,
+      contentType: 'application/json',
+      body: '{"code":"SyncConflictException","message":"x"}',
+    });
+  });
+  return race;
+}
+
+async function loginSeeded(browser: Browser) {
+  const state: ServerState = {
+    blob: await encryptTree(SEEDED),
+    lastUpdated: new Date('2024-01-01T00:00:00.000Z').toISOString(),
+    version: '1.1.13',
+  };
+  const ctx = await browser.newContext();
+  await installApiMock(ctx, state);
+  const page = await ctx.newPage();
+  await page.goto('/');
+  await login(page);
+  return { state, ctx, page };
+}
+
+test('adding while another device uploads keeps both bookmarks', async ({ browser }) => {
+  const { state, ctx, page } = await loginSeeded(browser);
+  // Twice, so the merge's own upload is refused as well.
+  const race = await raceUploads(ctx, state, 2);
+
+  await page.getByTestId('addTitle').fill('Mine');
+  await page.getByTestId('addUrl').fill('https://example.net/mine');
+  await page.getByTestId('addSubmit').click();
+  await expect(page.getByTestId('addMessage')).toHaveText('Added and synced.');
+  expect(race.refused).toBe(2);
+
+  await expect(page.getByRole('link', { name: 'Mine' })).toBeVisible();
+  await expect(page.getByRole('link', { name: THEIRS.title })).toBeVisible();
+  const uploaded = await decryptTree(state.blob);
+  expect(uploaded).toContain('example.net/mine');
+  expect(uploaded).toContain(THEIRS.url);
+  await ctx.close();
+});
+
+test('the Sync button keeps local changes when another device uploads meanwhile', async ({
+  browser,
+}) => {
+  const { state, ctx, page } = await loginSeeded(browser);
+  // Refused more often than the app retries: the bookmark stays here, waiting.
+  const race = await raceUploads(ctx, state, 4);
+  await page.getByTestId('addTitle').fill('Mine');
+  await page.getByTestId('addUrl').fill('https://example.net/mine');
+  await page.getByTestId('addSubmit').click();
+  await expect(page.getByTestId('syncNotice')).toContainText('Other devices are syncing');
+  await expect(page.getByRole('link', { name: 'Mine' })).toBeVisible();
+
+  await page.getByTestId('syncButton').click();
+  await expect(page.getByTestId('syncNotice')).toBeEmpty();
+  expect(race.refused).toBe(4);
+  await expect(page.getByRole('link', { name: 'Mine' })).toBeVisible();
+  await expect(page.getByRole('link', { name: THEIRS.title })).toBeVisible();
+  const uploaded = await decryptTree(state.blob);
+  expect(uploaded).toContain('example.net/mine');
+  expect(uploaded).toContain(THEIRS.url);
+  await ctx.close();
+});
+
+test('a bookmark added while a sync is downloading is not overwritten by it', async ({
+  browser,
+}) => {
+  const { state, ctx, page } = await loginSeeded(browser);
+  state.blob = await encryptTree([...SEEDED, THEIRS]);
+  state.lastUpdated = new Date('2024-06-01T00:00:00.000Z').toISOString();
+
+  // Holds the first download, which is the point where the sync has decided to replace
+  // the local tree and has not done it yet.
+  let release = (): void => undefined;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  let downloading = false;
+  await ctx.route(`${SERVICE_URL}/bookmarks/*`, async (route) => {
+    if (route.request().method() === 'GET' && !downloading) {
+      // The service answered before the bookmark below existed; the answer arrives after.
+      const answer = JSON.stringify({
+        bookmarks: state.blob,
+        lastUpdated: state.lastUpdated,
+        version: state.version,
+      });
+      downloading = true;
+      await held;
+      return route.fulfill({ status: 200, contentType: 'application/json', body: answer });
+    }
+    return route.fallback();
+  });
+  await page.getByTestId('syncButton').click();
+  await expect.poll(() => downloading).toBe(true);
+
+  await page.getByTestId('addTitle').fill('Mine');
+  await page.getByTestId('addUrl').fill('https://example.net/mine');
+  await page.getByTestId('addSubmit').click();
+  // Long enough for the add to reach the store if nothing made it wait.
+  await page.waitForTimeout(300);
+  release();
+
+  await expect(page.getByTestId('syncButton')).toHaveText('Sync');
+  await expect(page.getByTestId('addMessage')).toHaveText('Added and synced.');
+  await expect(page.getByRole('link', { name: 'Mine' })).toBeVisible();
+  await expect(page.getByRole('link', { name: THEIRS.title })).toBeVisible();
+  await expect.poll(() => decryptTree(state.blob)).toContain('example.net/mine');
+  expect(await decryptTree(state.blob)).toContain(THEIRS.url);
+  await ctx.close();
+});
