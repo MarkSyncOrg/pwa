@@ -78,9 +78,9 @@ foreground, and whenever the Sync button is pressed.
 
 The automatic ones run **after** the list is on screen, never before: the store is on
 disk, so the bookmarks are drawn from it first and the network is touched afterwards.
-That ordering is what makes a cold start offline unremarkable, and it is why they fail
-silently: a device with no connection, or a service that is down, still gets its list and
-simply does not get an update. A launch that carries a share skips the first one, since
+That ordering is what makes a cold start offline unremarkable, and it is why they say
+nothing when there is no connection or the service is down or busy: the device still gets
+its list and simply does not get an update. A launch that carries a share skips the first one, since
 saving the shared bookmark already pushes and reconciles.
 
 The foreground one listens on `visibilitychange`, the event a suspended PWA actually gets
@@ -102,6 +102,15 @@ exactly like one that never ran, so a list that is quietly hours stale would oth
 read as a fresh one. It is this device's own timestamp, written only by a completed sync
 and dropped on logout, not `SyncStore.getLastUpdated()`, which is the service's revision
 stamp and does not move when a sync has nothing to carry.
+
+A sync that fails says why in a notice under the header, which the next successful one
+clears. The automatic ones report only what will not pass on its own. A bookmark whose
+upload fails stays in the list and goes up with the next sync.
+
+If the service still knows the sync but has lost its data, the notice offers **Upload my
+bookmarks**. It syncs normally first and overwrites only if the service still holds
+nothing, so it cannot replace what another device has already put back. Other devices
+then take the uploaded list, so it belongs on the device with the most complete one.
 
 ## List view
 

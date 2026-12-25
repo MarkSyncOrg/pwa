@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { type BrowserContext, expect, type Page, test } from '@playwright/test';
+import { type Browser, type BrowserContext, expect, type Page, test } from '@playwright/test';
 import {
   BookmarkContainer,
   decryptData,
@@ -1132,5 +1132,125 @@ test('the header says when this device last synced, and remembers it', async ({ 
   await expect(page.getByTestId('loginForm')).toBeVisible();
   await login(page);
   await expect(page.getByTestId('lastSync')).toHaveText(/^synced \d{1,2}:\d{2}/);
+  await ctx.close();
+});
+
+/** Logs in with the seeded bookmarks, then has the service lose them. */
+async function loginThenLoseData(browser: Browser) {
+  const state: ServerState = {
+    blob: await encryptTree(SEEDED),
+    lastUpdated: new Date('2024-01-01T00:00:00.000Z').toISOString(),
+    version: '1.1.13',
+  };
+  const ctx = await browser.newContext();
+  await installApiMock(ctx, state);
+  const page = await ctx.newPage();
+  await page.goto('/');
+  await login(page);
+  state.blob = '';
+  state.lastUpdated = new Date('2024-06-01T00:00:00.000Z').toISOString();
+  return { state, ctx, page };
+}
+
+test('a failed sync says why, and the next good one clears it', async ({ browser }) => {
+  const state: ServerState = {
+    blob: await encryptTree(SEEDED),
+    lastUpdated: new Date('2024-01-01T00:00:00.000Z').toISOString(),
+    version: '1.1.13',
+  };
+  const ctx = await browser.newContext();
+  await installApiMock(ctx, state);
+  const page = await ctx.newPage();
+  await page.goto('/');
+  await login(page);
+
+  const notice = page.getByTestId('syncNotice');
+  await expect(notice).toBeEmpty();
+  await ctx.setOffline(true);
+  await ctx.route(`${SERVICE_URL}/**`, (route) => route.abort());
+  await page.getByTestId('syncButton').click();
+  await expect(notice).toContainText('Could not reach the sync service');
+  await expect(page.getByTestId('uploadButton')).toHaveCount(0);
+  await expect(page.getByTestId('syncButton')).toBeEnabled();
+
+  // A bookmark added now is kept, and the form does not invite adding it again.
+  await page.getByTestId('addUrl').fill('https://example.net/offline');
+  await page.getByTestId('addSubmit').click();
+  await expect(page.getByTestId('addMessage')).toHaveText('Saved on this device, but not synced yet.');
+  await expect(page.getByTestId('addUrl')).toHaveValue('');
+  await expect(page.getByTestId('bookmarkItem')).toHaveCount(3);
+
+  await ctx.unroute(`${SERVICE_URL}/**`);
+  await installApiMock(ctx, state);
+  await ctx.setOffline(false);
+  await page.getByTestId('syncButton').click();
+  await expect(notice).toBeEmpty();
+  await expect.poll(() => decryptTree(state.blob)).toContain('example.net/offline');
+  await ctx.close();
+});
+
+test('a wrong password at login says so', async ({ browser }) => {
+  const state: ServerState = {
+    blob: await encryptTree(SEEDED),
+    lastUpdated: new Date('2024-01-01T00:00:00.000Z').toISOString(),
+    version: '1.1.13',
+  };
+  const ctx = await browser.newContext();
+  await installApiMock(ctx, state);
+  const page = await ctx.newPage();
+  await page.goto('/');
+  await page.getByTestId('serviceUrl').fill(SERVICE_URL);
+  await page.getByTestId('syncId').fill(SYNC_ID);
+  await page.getByTestId('password').fill('not the password');
+  await page.getByTestId('loginSubmit').click();
+  await expect(page.getByTestId('loginMessage')).toContainText('cannot be read with this password');
+  await ctx.close();
+});
+
+test('bookmarks the service lost can be uploaded again', async ({ browser }) => {
+  const { state, ctx, page } = await loginThenLoseData(browser);
+
+  // Reported by the automatic sync on open too: it will not pass on its own.
+  await page.reload();
+  const notice = page.getByTestId('syncNotice');
+  await expect(notice).toContainText('has lost the bookmarks');
+  await expect(page.getByTestId('bookmarkItem')).toHaveCount(2);
+  expect(state.blob).toBe('');
+
+  await page.getByTestId('uploadButton').click();
+  await expect(notice).toHaveText('Bookmarks uploaded.');
+  await expect(page.getByTestId('bookmarkItem')).toHaveCount(2);
+  const uploaded = await decryptTree(state.blob);
+  for (const { url } of SEEDED) {
+    expect(uploaded).toContain(url);
+  }
+
+  await page.getByTestId('syncButton').click();
+  await expect(notice).toBeEmpty();
+  await ctx.close();
+});
+
+test('the upload does not replace what another device already put back', async ({ browser }) => {
+  const { state, ctx, page } = await loginThenLoseData(browser);
+  await page.getByTestId('syncButton').click();
+  await expect(page.getByTestId('uploadButton')).toBeVisible();
+
+  const repaired = await encryptTree([...SEEDED, { title: 'From Elsewhere', url: 'https://example.org/' }]);
+  state.blob = repaired;
+  state.lastUpdated = new Date('2024-07-01T00:00:00.000Z').toISOString();
+
+  await page.getByTestId('uploadButton').click();
+  await expect(page.getByTestId('syncNotice')).toContainText('nothing had to be replaced');
+  await expect(page.getByRole('link', { name: 'From Elsewhere' })).toBeVisible();
+  expect(state.blob).toBe(repaired);
+  await ctx.close();
+});
+
+test('any other bad answer is reported without offering the upload', async ({ browser }) => {
+  const { state, ctx, page } = await loginThenLoseData(browser);
+  state.blob = 42 as unknown as string;
+  await page.getByTestId('syncButton').click();
+  await expect(page.getByTestId('syncNotice')).toContainText('unexpected answer');
+  await expect(page.getByTestId('uploadButton')).toHaveCount(0);
   await ctx.close();
 });

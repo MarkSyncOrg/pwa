@@ -2,13 +2,22 @@ import {
   type BookmarkUrlPolicy,
   DESCRIPTION_MAX_LENGTH,
   formatTags,
+  InvalidCredentialsError,
+  InvalidServiceError,
   isSafeBookmarkUrl,
   isSyncableBookmarkUrl,
+  NetworkError,
   normalizeDescription,
   parseTags,
+  RequestEntityTooLargeError,
+  ServiceOfflineError,
   type SyncEngine,
   SyncConflictError,
+  SyncNotFoundError,
   type SyncStore,
+  TooManyRequestsError,
+  UnexpectedResponseError,
+  XbrowsersyncApi,
 } from '@marksyncorg/core';
 import {
   buildBookmarkTree,
@@ -193,6 +202,52 @@ function lastSyncLabel(at: string | undefined, now = new Date()): string {
   return `synced ${date.toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}, ${time}`;
 }
 
+/**
+ * What to tell the user about a failure. The core's typed errors often carry no message
+ * at all (a dropped connection, a wrong password), and what the service sends is written
+ * for developers, so the class decides the text and the message is only the fallback.
+ */
+function describeError(err: unknown): string {
+  if (err instanceof NetworkError) {
+    return 'Could not reach the sync service. Check your connection and try again.';
+  }
+  if (err instanceof ServiceOfflineError) {
+    return 'The sync service is not available right now. Try again later.';
+  }
+  if (err instanceof TooManyRequestsError) {
+    return 'The sync service is receiving too many requests. Wait a little and try again.';
+  }
+  if (err instanceof SyncNotFoundError) {
+    return 'The sync service does not have this sync ID.';
+  }
+  if (err instanceof InvalidServiceError) {
+    return 'This address does not answer as a sync service.';
+  }
+  if (err instanceof InvalidCredentialsError) {
+    return 'The bookmarks on the sync service cannot be read with this password.';
+  }
+  if (err instanceof RequestEntityTooLargeError) {
+    return 'Your bookmarks are larger than this sync service accepts.';
+  }
+  return (err instanceof Error && err.message) || 'The sync service gave an unexpected answer.';
+}
+
+/** Failures that pass on their own, so an automatic sync does not report them. */
+function isTransient(err: unknown): boolean {
+  return (
+    err instanceof NetworkError ||
+    err instanceof ServiceOfflineError ||
+    err instanceof TooManyRequestsError
+  );
+}
+
+/** The bookmark is in the local store, but the sync that should have carried it failed. */
+class SavedNotSyncedError extends Error {
+  constructor() {
+    super('Saved on this device, but not synced yet.');
+  }
+}
+
 // Long URLs are truncated to one line by CSS; dropping the scheme and any
 // trailing slash first spends that line on the part that identifies the page.
 function prettyUrl(url: string): string {
@@ -291,6 +346,10 @@ export class App {
   /** ISO timestamp of this device's last completed sync, as the header last read it. */
   private lastSync: string | undefined;
   private syncBtn: HTMLButtonElement | undefined;
+  /** Where a failed sync is reported, under the header. */
+  private noticeEl: HTMLElement | undefined;
+  /** The notice's upload button, while the notice is offering it. */
+  private uploadBtn: HTMLButtonElement | undefined;
   /** When the last sync started, so the automatic ones keep their distance. */
   private lastSyncStartedAt = 0;
   /** Guards against a second sync starting on top of one already in flight. */
@@ -348,7 +407,7 @@ export class App {
    * the list draws from, and it is already on disk, so the bookmarks are on screen
    * before the network is touched. A device that opens the app offline, or against a
    * service that is down, still sees its bookmarks and simply does not get an update,
-   * which is why the failure is silent here and noisy nowhere.
+   * which is why {@link doSync} keeps that kind of failure quiet here.
    *
    * The caller skips it when a share arrived with the launch: that path pushes the new
    * bookmark and reconciles as part of saving it, so this would be the same round trip
@@ -481,6 +540,8 @@ export class App {
     this.addFields = undefined;
     this.statusEl = undefined;
     this.syncBtn = undefined;
+    this.noticeEl = undefined;
+    this.uploadBtn = undefined;
     if (this.suggestTimer !== undefined) {
       clearTimeout(this.suggestTimer);
       this.suggestTimer = undefined;
@@ -550,7 +611,8 @@ export class App {
       submit.disabled = false;
       submit.textContent = 'Log in';
       message.className = 'msg error';
-      message.textContent = err instanceof Error ? err.message : 'Login failed.';
+      // The core's own message first: at login it can say what is wrong with the input.
+      message.textContent = (err instanceof Error && err.message) || describeError(err);
     }
   }
 
@@ -576,6 +638,9 @@ export class App {
     this.syncBtn = syncBtn;
     syncBtn.addEventListener('click', () => void this.doSync());
     logoutBtn.addEventListener('click', () => void this.logout());
+
+    const notice = el('div', { role: 'alert', 'data-testid': 'syncNotice' });
+    this.noticeEl = notice;
 
     // Add form. Description and tags are here for the same reason they are in the
     // extension's popup: they are part of the bookmark, so the moment it is created is
@@ -668,6 +733,7 @@ export class App {
 
     this.root.append(
       el('header', { class: 'bar' }, brandMark(), el('h1', {}, 'MarkSync'), versionTag(), themeToggle(), status, syncBtn, logoutBtn),
+      notice,
       addForm,
       this.bookmarkletSetting(),
       el('div', { class: 'card' }, el('label', {}, 'Search'), search, countEl, listEl),
@@ -955,17 +1021,14 @@ export class App {
         fields.description.value.trim(),
         parseTags(fields.tags.value),
       );
-      fields.title.value = '';
-      fields.url.value = '';
-      fields.description.value = '';
-      fields.tags.value = '';
-      fields.hint.textContent = '';
-      this.renderDescriptionCount();
-      // The next bookmark is a different page, so it gets its own suggestion.
-      this.suggestedFor = undefined;
+      this.resetAddForm(fields);
       msg.className = 'msg ok';
       msg.textContent = 'Added and synced.';
     } catch (err) {
+      // Already in the list: leaving the form filled in would invite adding it twice.
+      if (err instanceof SavedNotSyncedError) {
+        this.resetAddForm(fields);
+      }
       msg.className = 'msg error';
       msg.textContent = err instanceof Error ? err.message : 'Failed to add.';
     } finally {
@@ -973,7 +1036,21 @@ export class App {
     }
   }
 
-  /** Adds locally, pushes to the service, then re-renders the list. */
+  private resetAddForm(fields: AddFormFields): void {
+    fields.title.value = '';
+    fields.url.value = '';
+    fields.description.value = '';
+    fields.tags.value = '';
+    fields.hint.textContent = '';
+    this.renderDescriptionCount();
+    // The next bookmark is a different page, so it gets its own suggestion.
+    this.suggestedFor = undefined;
+  }
+
+  /**
+   * Adds locally, pushes to the service, then re-renders the list. Throws
+   * {@link SavedNotSyncedError} if only the push failed, once the notice says why.
+   */
   private async addBookmark(
     title: string,
     url: string,
@@ -985,19 +1062,41 @@ export class App {
     // sit in the local list looking saved and never reach another device.
     assertSyncableUrl(url, this.urlPolicy);
     await this.provider.addBookmark(title, url, description, tags);
-    await this.pushWithLastWriteWins();
+    try {
+      await this.pushWithLastWriteWins();
+    } catch (err) {
+      await this.refreshResults();
+      await this.reportSyncError(err);
+      throw new SavedNotSyncedError();
+    }
+    this.showNotice();
     await this.refreshResults();
   }
 
   /**
    * Reconciles with the service and redraws the list.
    *
-   * `silent` is for the sync the app runs on open, where a failure is an ordinary
-   * outcome (offline, service down) and there is nothing for the user to do about it.
+   * `silent` is for the syncs nobody asked for, where being offline or finding the
+   * service down is an ordinary outcome and there is nothing for the user to do about it.
+   * Any other failure is reported even then, because it will not pass on its own.
    * A failure never discards what is on screen either way: the list is already showing
    * the local store, so only the button goes back to how it was.
    */
   private async doSync({ silent = false }: { silent?: boolean } = {}): Promise<void> {
+    await this.runSync(async () => {
+      try {
+        await this.engine.sync();
+      } catch (err) {
+        if (!(err instanceof SyncConflictError)) {
+          throw err;
+        }
+        await this.engine.forcePull();
+      }
+    }, silent);
+  }
+
+  /** Runs one operation against the service, with the buttons, header and notice around it. */
+  private async runSync(operation: () => Promise<void>, silent = false): Promise<boolean> {
     const btn = this.syncBtn;
     this.syncing = true;
     // Taken at the start, so a slow sync holds the automatic ones off for its own
@@ -1007,30 +1106,117 @@ export class App {
       btn.disabled = true;
       btn.textContent = 'Syncing…';
     }
+    if (this.uploadBtn) {
+      this.uploadBtn.disabled = true;
+    }
     try {
-      try {
-        await this.engine.sync();
-      } catch (err) {
-        if (!(err instanceof SyncConflictError)) {
-          throw err;
-        }
-        await this.engine.forcePull();
-      }
+      await operation();
       await this.recordSync();
+      this.showNotice();
       // Only the results region: a sync must not take the add form out from under
       // someone who is filling it in, which is a real risk now that one can arrive on
       // its own while the app sits in the foreground.
       await this.refreshResults();
+      return true;
     } catch (err) {
-      if (!silent) {
-        console.error(err);
+      if (!silent || !isTransient(err)) {
+        await this.reportSyncError(err);
       }
+      return false;
     } finally {
       this.syncing = false;
+      if (this.uploadBtn) {
+        this.uploadBtn.disabled = false;
+      }
       if (btn) {
         btn.disabled = false;
         btn.textContent = 'Sync';
       }
+    }
+  }
+
+  /** Fills the notice under the header, or empties it when called without a text. */
+  private showNotice(text?: string, kind: 'error' | 'ok' = 'error', action?: HTMLButtonElement): void {
+    this.uploadBtn = action;
+    if (!this.noticeEl) {
+      return;
+    }
+    this.noticeEl.className = text ? `msg ${kind} sync-notice` : '';
+    this.noticeEl.replaceChildren(...(text ? [text] : []), ...(action ? [action] : []));
+  }
+
+  /** Says why a sync failed, and offers the upload when that is what repairs it. */
+  private async reportSyncError(err: unknown): Promise<void> {
+    console.error(err);
+    if (!(err instanceof UnexpectedResponseError) || !(await this.serviceLostData())) {
+      this.showNotice(describeError(err));
+      return;
+    }
+    const lost = 'The sync service has lost the bookmarks of this sync.';
+    if (this.bookmarks.length === 0) {
+      this.showNotice(`${lost} This device has none to upload: use one that still has them.`);
+      return;
+    }
+    const upload = el(
+      'button',
+      { type: 'button', class: 'secondary', 'data-testid': 'uploadButton' },
+      'Upload my bookmarks',
+    );
+    upload.addEventListener('click', () => void this.uploadLostData());
+    this.showNotice(
+      `${lost} The ones on this device are safe. Upload them from the device with the most ` +
+        'complete list, because your other devices will then switch to that list.',
+      'error',
+      upload,
+    );
+  }
+
+  /**
+   * Whether the service still knows this sync but holds nothing for it. Asked directly,
+   * because the engine's error is the same one it raises for any malformed answer.
+   */
+  private async serviceLostData(): Promise<boolean> {
+    const info = await this.store.getSyncInfo();
+    if (!info) {
+      return false;
+    }
+    try {
+      return !(await new XbrowsersyncApi(info.serviceUrl).getSync(info.syncId)).bookmarks;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Puts this device's bookmarks back on a service that lost them.
+   *
+   * The notice may have been on screen for a while, and another device may have repaired
+   * the sync since. So this syncs normally first, and overwrites only if the service
+   * still holds nothing.
+   */
+  private async uploadLostData(): Promise<void> {
+    if (this.syncing) {
+      return;
+    }
+    let uploaded = false;
+    const done = await this.runSync(async () => {
+      try {
+        await this.engine.sync();
+      } catch (err) {
+        if (!(err instanceof UnexpectedResponseError) || !(await this.serviceLostData())) {
+          throw err;
+        }
+        await this.engine.forcePush();
+        uploaded = true;
+      }
+    });
+    if (done) {
+      this.showNotice(
+        uploaded
+          ? 'Bookmarks uploaded.'
+          : 'The sync is working again, so nothing had to be replaced.',
+        'ok',
+      );
     }
   }
 
